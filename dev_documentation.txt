@@ -1,0 +1,311 @@
+# Vocalyze Development Documentation
+# ═══════════════════════════════════════════════════════════════════════════════
+
+## Project Overview
+- **Project Name**: Vocalyze
+- **Platform**: iOS (SwiftUI)
+- **Purpose**: Text-to-speech reader application
+
+## Architecture Overview
+- Entry Point: `VocalyzeApp.swift`
+- Dependency Injection: `DependencyContainer.swift`
+- Pattern: Composition Root with @EnvironmentObject injection
+
+## Key Components
+- **App/**: Application entry point and DI container
+- **Core/**: Models, Protocols, and Services
+- **Features/**: Feature modules (Import, Library, Onboarding, Reader, Settings)
+- **Tests/**: Unit tests and UI tests
+
+---
+
+## Change Log
+(Updates documented with timestamps)
+
+---
+
+### 2026-01-30 | Debug Session: Swift 6 Concurrency Errors in SpeechService.swift
+
+**Issue**: Build failed with 4 errors accessing `Timer?` properties from `deinit`
+
+**Error Messages**:
+```
+Cannot access property 'nowPlayingTimer' with a non-Sendable type 'Timer?' from nonisolated deinit
+Cannot access property 'sleepTimer' with a non-Sendable type 'Timer?' from nonisolated deinit
+```
+
+**Root Cause Analysis**:
+- `SpeechService` is `@MainActor` isolated
+- `deinit` is always `nonisolated` in Swift (can run on any thread)
+- `Timer` is not `Sendable`, so accessing it across actor boundaries is forbidden in Swift 6
+- Swift 6 strict concurrency checking enforces this at compile time
+
+**Fix Applied**:
+Changed timer property declarations from:
+```swift
+private var nowPlayingTimer: Timer?
+private var sleepTimer: Timer?
+```
+
+To:
+```swift
+private nonisolated(unsafe) var nowPlayingTimer: Timer?
+private nonisolated(unsafe) var sleepTimer: Timer?
+```
+
+**Why This Works**:
+- `nonisolated(unsafe)` tells Swift we manually guarantee thread safety
+- All runtime access to these timers happens on @MainActor methods (safe)
+- Only `deinit` needs nonisolated access (for cleanup)
+- This is a common pattern for @MainActor classes with cleanup needs
+
+**File Changed**: `Vocalyze/Core/Services/SpeechService.swift` (lines 195-206)
+
+**Learning Note**:
+When working with Swift 6 strict concurrency and `@MainActor` classes:
+- Remember that `deinit` is ALWAYS nonisolated
+- Properties accessed in `deinit` that aren't `Sendable` need special handling
+- `nonisolated(unsafe)` is appropriate when you can prove thread safety manually
+- Alternative: Create an explicit `cleanup()` method to call before deallocation
+
+---
+
+### 2026-01-30 | Debug Session: Swift 6 Singleton Concurrency Error in Document.swift
+
+**Issue**: Build failed with error about `WordCountCache.shared` not being concurrency-safe
+
+**Error Message**:
+```
+Static property 'shared' is not concurrency-safe because non-'Sendable' type 'WordCountCache' may have shared mutable state
+```
+
+**Root Cause Analysis**:
+- `WordCountCache` is a singleton with mutable state (`cache` dictionary)
+- The class uses `NSLock` for thread safety (correct approach)
+- BUT Swift 6 can't verify lock-based synchronization at compile time
+- A `static let shared` of a non-Sendable type triggers the error
+
+**Fix Applied**:
+Changed class declaration from:
+```swift
+final class WordCountCache {
+    @MainActor static let shared = WordCountCache()
+```
+
+To:
+```swift
+final class WordCountCache: @unchecked Sendable {
+    static let shared = WordCountCache()
+```
+
+**Why This Works**:
+- `@unchecked Sendable` tells Swift "trust me, I handle thread safety manually"
+- The `NSLock` already provides proper synchronization
+- This is the correct pattern for lock-based thread-safe singletons in Swift 6
+
+**File Changed**: `Vocalyze/Core/Models/Document.swift` (lines 559-565)
+
+**Learning Note**:
+For thread-safe singletons in Swift 6, you have 3 options:
+1. **`@unchecked Sendable`** - Use when you have manual synchronization (locks, queues)
+2. **`@MainActor` on entire class** - Use when all access should be on main thread
+3. **Convert to Actor** - Use for new code; provides compiler-verified safety
+
+---
+
+### 2026-01-30 | Debug Session: Two More Swift 6 Concurrency Errors
+
+**Issue 1**: `WordCache.shared` in ReaderView.swift - same singleton pattern error
+
+**Fix Applied** (ReaderView.swift, line ~540):
+```swift
+// BEFORE
+final class WordCache {
+    static let shared = WordCache()
+
+// AFTER  
+final class WordCache: @unchecked Sendable {
+    static let shared = WordCache()
+```
+
+**Why**: Same pattern as `WordCountCache` - uses `NSLock` for thread safety.
+
+---
+
+**Issue 2**: `BookCompilationService` - "Cannot find in scope" error
+
+**Error Message**:
+```
+Cannot find 'BookCompilationService' in scope
+```
+
+**Root Cause**:
+- `BookCompilationService` is `@MainActor ObservableObject`
+- Stored as `private let` in a non-`@MainActor` struct
+- Swift 6 prevents instantiation of `@MainActor` types from non-isolated contexts
+
+**Fix Applied** (ImportView.swift, line 563):
+```swift
+// BEFORE
+private let compilationService = BookCompilationService()
+
+// AFTER
+@StateObject private var compilationService = BookCompilationService()
+```
+
+**Why This Works**:
+- `@StateObject` is designed for owning `ObservableObject` instances in SwiftUI
+- SwiftUI's `@StateObject` handles the `@MainActor` isolation automatically
+- Also makes sense architecturally - `ObservableObject` should be `@StateObject`
+
+**Files Changed**:
+- `Features/Reader/Views/ReaderView.swift` (line ~540)
+- `Features/Import/Views/ImportView.swift` (line 563)
+
+**Learning Note**:
+In Swift 6, when using `@MainActor ObservableObject` in SwiftUI:
+- Always use `@StateObject` (if you own it) or `@ObservedObject` (if passed in)
+- Never use `let` or `var` for `@MainActor` types in non-`@MainActor` structs
+- SwiftUI property wrappers handle actor isolation correctly
+
+---
+
+### 2026-01-30 | Debug Session: Missing Files in Xcode Project
+
+**Issue**: "Cannot find 'BookCompilationService' in scope" error persisted
+
+**Root Cause**:
+The files existed in the filesystem but were **NOT added to the Xcode project**:
+- `BookCompilationService.swift` - existed in folder, not in project
+- `CrashReportingService.swift` - existed in folder, not in project
+
+**How to Identify This Issue**:
+1. File exists in Finder/folder structure
+2. Grepping `project.pbxproj` for the filename returns no results
+3. Error says "Cannot find X in scope" (not a type error)
+
+**Fix Applied**:
+Modified `project.pbxproj` to add both files in 4 sections:
+1. **PBXBuildFile** - Maps file to build
+2. **PBXFileReference** - Defines the file 
+3. **PBXGroup (Services)** - Adds to folder structure
+4. **PBXSourcesBuildPhase** - Includes in compilation
+
+**Files Changed**: `Vocalyze.xcodeproj/project.pbxproj`
+
+**Learning Note**:
+When adding files to an iOS project:
+- Adding file to folder does NOT add it to Xcode project
+- Must either: (a) drag into Xcode, or (b) manually edit project.pbxproj
+- "Cannot find X in scope" often means file not in target, not just import issue
+- Use `grep` on `project.pbxproj` to verify file inclusion
+
+---
+
+### 2026-01-30 | Debug Session: Unterminated Comment Error in CrashReportingService.swift
+
+**Issue**: Build failed with "Unterminated '/*' comment" error
+
+**Error Message**:
+```
+CrashReportingService.swift:287:4: error: Unterminated '/*' comment
+CrashReportingService.swift:220:1: note: Comment started here
+```
+
+**Root Cause**:
+Inside the block comment (lines 220-287), line 263 contained:
+```
+"${BUILD_DIR%Build/*}SourcePackages/..."
+```
+
+The `/*` inside `Build/*` (a shell glob pattern) was being misinterpreted by the Swift compiler as starting a nested comment, breaking the comment block structure.
+
+**Fix Applied**:
+Converted the entire block comment (`/* ... */`) to line comments (`// ...`).
+
+**File Changed**: `CrashReportingService.swift` (lines 219-287)
+
+**Learning Note**:
+Avoid `/*` block comments when the content might contain:
+- Shell glob patterns like `*.swift` or `Build/*`
+- File paths with wildcards
+- Any text containing `/*` or `*/`
+
+Use `//` line comments instead for documentation that might contain these patterns.
+
+---
+
+### 2026-01-30 | Debug Session: Two More Swift 6 Issues
+
+**Issue 1**: Missing `autoSaveEnabled` variable in ImportView.swift
+
+**Error Messages**:
+```
+Cannot find 'autoSaveEnabled' in scope (lines 876, 897, 902)
+```
+
+**Root Cause**:
+Variable was used in the code but never declared as a `@State` property.
+
+**Fix Applied** (ImportView.swift, line ~578):
+```swift
+// Added:
+@State private var autoSaveEnabled = false
+```
+
+---
+
+**Issue 2**: Timer callback calling @MainActor method from nonisolated context (ReaderView.swift)
+
+**Warning**:
+```
+Call to main actor-isolated instance method 'saveProgressIfNeeded(force:)' in a synchronous nonisolated context
+```
+
+**Root Cause**:
+- Timer callbacks are nonisolated (can run on any thread)
+- `saveProgressIfNeeded` is `@MainActor` isolated (inherited from View protocol)
+- Swift 6 requires explicit actor context when crossing boundaries
+
+**Fix Applied** (ReaderView.swift, line ~268):
+```swift
+// BEFORE
+autoSaveTimer = Timer.scheduledTimer(...) { _ in
+    saveProgressIfNeeded(force: false)  // ERROR!
+}
+
+// AFTER (for structs - can't use weak self!)
+let repository = self.repository
+let speechService = self.speechService
+let document = self.document
+
+autoSaveTimer = Timer.scheduledTimer(...) { _ in
+    Task { @MainActor in
+        let currentPosition = speechService.currentPosition
+        repository.updateProgress(for: document.id, position: currentPosition)
+    }
+}
+```
+
+**Why This Works**:
+- `Task { @MainActor in }` creates a new task that runs on the main actor
+- SwiftUI Views are **structs** - can't use `weak self`
+- Instead, capture the specific dependencies the callback needs
+- Captured reference types (like ObservableObjects) work correctly
+
+**Files Changed**:
+- `ImportView.swift` (line ~578)
+- `ReaderView.swift` (lines ~265-275)
+
+**Learning Note**:
+In Swift 6, Timer/NotificationCenter callbacks are nonisolated. To call `@MainActor` methods:
+```swift
+// Pattern for Timer callbacks calling @MainActor methods
+Timer.scheduledTimer(...) { [weak self] _ in
+    Task { @MainActor in
+        self?.myMainActorMethod()
+    }
+}
+```
+
+---
